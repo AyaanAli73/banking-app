@@ -1,0 +1,642 @@
+// ============================================================================
+// Banking Management System — Prisma Schema
+// ============================================================================
+// Database     : PostgreSQL
+// ORM          : Prisma (v6+)
+// Architecture : Multi-branch banking platform with role-based access,
+//                full transaction audit trail, loan lifecycle management,
+//                and beneficiary-linked fund transfers.
+//
+// Design Decisions:
+//   1. UUIDs as primary keys — prevents enumeration attacks and supports
+//      distributed ID generation across branches.
+//   2. Decimal(19,4) for monetary fields — avoids floating-point rounding
+//      errors; 19 digits covers values up to 999 trillion with 4 decimal
+//      places, which is the banking industry standard (ISO 4217).
+//   3. Soft-delete via `isActive` flags — financial records must never be
+//      physically deleted for regulatory compliance.
+//   4. Composite and partial indexes — optimised for the most common query
+//      patterns (account lookups, transaction history, loan status).
+//   5. Audit_Logs use JSONB for `oldValue`/`newValue` — schema-agnostic
+//      change capture without migration overhead.
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// ENUMS
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Role-based access control.
+/// CUSTOMER  — end-user with account access only.
+/// EMPLOYEE  — branch staff; can process transactions and service requests.
+/// MANAGER   — branch-level oversight; can approve loans and overrides.
+/// ADMIN     — system-wide superuser; full platform control.
+enum Role {
+  CUSTOMER
+  EMPLOYEE
+  MANAGER
+  ADMIN
+}
+
+/// Classifies the type of bank account.
+/// SAVINGS   — interest-bearing personal account.
+/// CURRENT   — non-interest business/chequing account.
+/// FIXED     — fixed-deposit / term-deposit account.
+/// RECURRING — recurring-deposit account with periodic contributions.
+enum AccountType {
+  SAVINGS
+  CURRENT
+  FIXED
+  RECURRING
+}
+
+/// Lifecycle status of an account.
+/// ACTIVE    — fully operational.
+/// DORMANT   — no transactions for a regulatory threshold period.
+/// FROZEN    — temporarily restricted (e.g., legal hold, fraud review).
+/// CLOSED    — permanently closed; balance zeroed out.
+enum AccountStatus {
+  ACTIVE
+  DORMANT
+  FROZEN
+  CLOSED
+}
+
+/// Classifies the direction / nature of a transaction.
+/// DEPOSIT      — credit into the account.
+/// WITHDRAWAL   — debit from the account (cash / ATM).
+/// TRANSFER     — inter-account fund movement.
+/// LOAN_CREDIT  — disbursement of an approved loan.
+/// EMI_DEBIT    — automated EMI deduction.
+/// FEE          — service charges, penalties, etc.
+/// REVERSAL     — correction of a prior transaction.
+enum TransactionType {
+  DEPOSIT
+  WITHDRAWAL
+  TRANSFER
+  LOAN_CREDIT
+  EMI_DEBIT
+  FEE
+  REVERSAL
+}
+
+/// Settlement status of a transaction.
+/// PENDING    — initiated but not yet settled.
+/// COMPLETED  — successfully settled.
+/// FAILED     — settlement failed (insufficient funds, network error).
+/// REVERSED   — undone via a compensating REVERSAL transaction.
+enum TransactionStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  REVERSED
+}
+
+/// Lifecycle status of a loan application.
+/// PENDING    — submitted, awaiting review.
+/// APPROVED   — approved by a manager; awaiting disbursement.
+/// DISBURSED  — funds released to the borrower's account.
+/// CLOSED     — fully repaid.
+/// DEFAULTED  — borrower failed to meet repayment obligations.
+/// REJECTED   — application denied.
+enum LoanStatus {
+  PENDING
+  APPROVED
+  DISBURSED
+  CLOSED
+  DEFAULTED
+  REJECTED
+}
+
+/// Repayment status of an individual EMI instalment.
+/// UPCOMING   — not yet due.
+/// PAID       — paid on or before the due date.
+/// OVERDUE    — past due date and unpaid.
+/// PARTIALLY_PAID — partial payment received.
+enum EMIStatus {
+  UPCOMING
+  PAID
+  OVERDUE
+  PARTIALLY_PAID
+}
+
+/// Category of action recorded in the audit log.
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  LOGIN
+  LOGOUT
+  PASSWORD_CHANGE
+  TRANSFER
+  LOAN_APPROVAL
+  ACCOUNT_FREEZE
+}
+
+enum CardType {
+  DEBIT
+  CREDIT
+  VIRTUAL
+}
+
+enum CardStatus {
+  ACTIVE
+  FROZEN
+  BLOCKED
+  EXPIRED
+}
+
+enum KYCStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// MODELS
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Core identity model. Every person interacting with the system — whether
+/// a customer, branch employee, or admin — has exactly one User record.
+/// Authentication credentials and role assignment live here; domain-specific
+/// profiles are in the Customer / Employee models linked via one-to-one.
+model User {
+  id        String   @id @default(uuid()) @db.Uuid
+  email     String   @unique @db.VarChar(255)
+  password  String   @db.VarChar(255) /// bcrypt / argon2 hash — never plaintext.
+  role      Role     @default(CUSTOMER)
+  isActive  Boolean  @default(true) @map("is_active")
+  lastLogin DateTime? @map("last_login")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // ── Relations ──
+  customer  Customer? /// One-to-one: exists only when role = CUSTOMER.
+  employee  Employee? /// One-to-one: exists only when role ∈ {EMPLOYEE, MANAGER, ADMIN}.
+  auditLogs AuditLog[] /// All audit entries authored by this user.
+  kycDocumentsReviewed KYCDocument[] /// KYC documents reviewed by this admin/employee.
+
+  @@index([email])
+  @@index([role])
+  @@map("users")
+}
+
+/// Extended profile for bank customers.
+/// Separated from User so that employee-specific and customer-specific fields
+/// don't pollute each other (Single Responsibility Principle).
+model Customer {
+  id            String   @id @default(uuid()) @db.Uuid
+  userId        String   @unique @map("user_id") @db.Uuid
+  firstName     String   @map("first_name") @db.VarChar(100)
+  lastName      String   @map("last_name") @db.VarChar(100)
+  dateOfBirth   DateTime @map("date_of_birth") @db.Date
+  phone         String   @unique @db.VarChar(20)
+  address       String   @db.Text
+  city          String   @db.VarChar(100)
+  state         String   @db.VarChar(100)
+  postalCode    String   @map("postal_code") @db.VarChar(20)
+  country       String   @default("IN") @db.Char(2) /// ISO 3166-1 alpha-2.
+
+  /// Government-issued identity number (e.g., PAN, SSN, Aadhaar).
+  /// Encrypted at the application layer before storage.
+  identityNumber String  @unique @map("identity_number") @db.VarChar(50)
+  identityType   String  @map("identity_type") @db.VarChar(30) /// PAN, AADHAAR, SSN, PASSPORT, etc.
+
+  kycVerified   Boolean  @default(false) @map("kyc_verified")
+  creditScore   Int      @default(0) @map("credit_score")
+  overdraftLimit Decimal @default(0) @map("overdraft_limit") @db.Decimal(19, 4)
+  isActive      Boolean  @default(true) @map("is_active")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  // ── Relations ──
+  user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accounts      Account[] /// One-to-many: a customer can hold multiple accounts.
+  beneficiaries Beneficiary[] /// One-to-many: registered transfer recipients.
+  loans         Loan[] /// One-to-many: loan applications / active loans.
+  cards         Card[]
+  kycDocuments  KYCDocument[]
+
+  @@index([firstName, lastName])
+  @@index([phone])
+  @@index([kycVerified])
+  @@map("customers")
+}
+
+/// Extended profile for bank staff (tellers, officers, managers, admins).
+model Employee {
+  id           String   @id @default(uuid()) @db.Uuid
+  userId       String   @unique @map("user_id") @db.Uuid
+  firstName    String   @map("first_name") @db.VarChar(100)
+  lastName     String   @map("last_name") @db.VarChar(100)
+  employeeCode String   @unique @map("employee_code") @db.VarChar(20) /// Internal HR code.
+  designation  String   @db.VarChar(100) /// e.g., "Senior Loan Officer".
+  phone        String   @db.VarChar(20)
+  branchId     String   @map("branch_id") @db.Uuid
+  hiredAt      DateTime @map("hired_at") @db.Date
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  // ── Relations ──
+  user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branch        Branch        @relation(fields: [branchId], references: [id])
+  approvedLoans Loan[]        @relation("LoanApprover") /// Loans this employee approved (managers only).
+
+  @@index([branchId])
+  @@index([employeeCode])
+  @@map("employees")
+}
+
+/// Physical or virtual branch of the bank.
+/// Every account is domiciled at a branch; every employee is assigned to one.
+model Branch {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String   @db.VarChar(200)
+  code        String   @unique @db.VarChar(20) /// IFSC / SWIFT-style branch code.
+  address     String   @db.Text
+  city        String   @db.VarChar(100)
+  state       String   @db.VarChar(100)
+  postalCode  String   @map("postal_code") @db.VarChar(20)
+  country     String   @default("IN") @db.Char(2)
+  phone       String   @db.VarChar(20)
+  isActive    Boolean  @default(true) @map("is_active")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  // ── Relations ──
+  employees Employee[] /// Staff assigned to this branch.
+  accounts  Account[]  /// Accounts domiciled here.
+
+  @@index([code])
+  @@index([city, state])
+  @@map("branches")
+}
+
+/// A financial account held by a customer at a specific branch.
+/// Balances are stored as Decimal(19,4) for precision.
+model Account {
+  id            String        @id @default(uuid()) @db.Uuid
+  accountNumber String        @unique @map("account_number") @db.VarChar(20) /// System-generated, unique across the bank.
+  customerId    String        @map("customer_id") @db.Uuid
+  branchId      String        @map("branch_id") @db.Uuid
+  type          AccountType   @default(SAVINGS)
+  status        AccountStatus @default(ACTIVE)
+
+  /// Current ledger balance. Updated transactionally alongside every
+  /// credit/debit to guarantee consistency (optimistic locking recommended).
+  balance       Decimal       @default(0) @db.Decimal(19, 4)
+
+  /// Currency code per ISO 4217 (e.g., INR, USD, EUR).
+  currency      String        @default("INR") @db.Char(3)
+
+  /// Interest rate applicable to this account (annualised, in %).
+  interestRate  Decimal       @default(0) @map("interest_rate") @db.Decimal(5, 2)
+
+  openedAt      DateTime      @default(now()) @map("opened_at")
+  closedAt      DateTime?     @map("closed_at")
+  createdAt     DateTime      @default(now()) @map("created_at")
+  updatedAt     DateTime      @updatedAt @map("updated_at")
+
+  // ── Relations ──
+  customer     Customer      @relation(fields: [customerId], references: [id])
+  branch       Branch        @relation(fields: [branchId], references: [id])
+  transactions Transaction[] /// One-to-many: full transaction history.
+  loans        Loan[]        /// Loans disbursed into / repaid from this account.
+  cards        Card[]
+  fixedDeposits FixedDeposit[]
+
+  @@index([customerId])
+  @@index([branchId])
+  @@index([status])
+  @@index([accountNumber])
+  @@map("accounts")
+}
+
+/// An immutable record of a financial event against an account.
+/// Transactions are append-only; corrections are handled via REVERSAL entries
+/// linked by `referenceTransactionId`.
+///
+/// Architectural note: the `balanceAfter` snapshot enables point-in-time
+/// balance reconstruction without replaying the full ledger — critical for
+/// statement generation and reconciliation.
+model Transaction {
+  id                      String            @id @default(uuid()) @db.Uuid
+  accountId               String            @map("account_id") @db.Uuid
+  type                    TransactionType
+  status                  TransactionStatus @default(PENDING)
+
+  /// Positive value for credits, positive value for debits.
+  /// The sign convention is handled by `type`; `amount` is always >= 0.
+  amount                  Decimal           @db.Decimal(19, 4)
+
+  /// Account balance immediately after this transaction settled.
+  /// NULL while status = PENDING.
+  balanceAfter            Decimal?          @map("balance_after") @db.Decimal(19, 4)
+
+  currency                String            @default("INR") @db.Char(3)
+  description             String?           @db.VarChar(500)
+
+  /// For TRANSFER type: the counterparty account that receives / sends funds.
+  /// NULL for non-transfer transactions.
+  counterpartyAccountId   String?           @map("counterparty_account_id") @db.Uuid
+
+  /// For REVERSAL type: links back to the original transaction being reversed.
+  referenceTransactionId  String?           @map("reference_transaction_id") @db.Uuid
+
+  /// Unique idempotency key provided by the caller to prevent duplicate
+  /// processing (e.g., network retries). Enforced via unique constraint.
+  idempotencyKey          String?           @unique @map("idempotency_key") @db.VarChar(64)
+
+  transactedAt            DateTime          @default(now()) @map("transacted_at")
+  settledAt               DateTime?         @map("settled_at")
+  createdAt               DateTime          @default(now()) @map("created_at")
+
+  // ── Relations ──
+  account                 Account           @relation(fields: [accountId], references: [id])
+  referenceTransaction    Transaction?      @relation("TransactionReversal", fields: [referenceTransactionId], references: [id])
+  reversals               Transaction[]     @relation("TransactionReversal")
+
+  @@index([accountId, transactedAt(sort: Desc)])
+  @@index([status])
+  @@index([type])
+  @@index([counterpartyAccountId])
+  @@index([transactedAt])
+  @@map("transactions")
+}
+
+/// A pre-registered recipient for fund transfers.
+/// Beneficiaries must be verified (e.g., penny-drop) before they can be used
+/// in high-value transfers; the `isVerified` flag controls this gate.
+model Beneficiary {
+  id                String   @id @default(uuid()) @db.Uuid
+  customerId        String   @map("customer_id") @db.Uuid
+
+  /// Display name chosen by the customer for easy identification.
+  nickname          String   @db.VarChar(100)
+
+  /// Beneficiary's bank account number (external or internal).
+  accountNumber     String   @map("account_number") @db.VarChar(20)
+
+  /// Branch code of the beneficiary's bank (IFSC / SWIFT / routing number).
+  bankCode          String   @map("bank_code") @db.VarChar(20)
+
+  bankName          String   @map("bank_name") @db.VarChar(200)
+  accountHolderName String   @map("account_holder_name") @db.VarChar(200)
+
+  isVerified        Boolean  @default(false) @map("is_verified")
+  isActive          Boolean  @default(true) @map("is_active")
+  coolingOffEnd     DateTime? @map("cooling_off_end")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  // ── Relations ──
+  customer Customer @relation(fields: [customerId], references: [id])
+
+  /// Prevent duplicate beneficiary registrations for the same customer.
+  @@unique([customerId, accountNumber, bankCode], name: "unique_beneficiary_per_customer")
+  @@index([customerId])
+  @@map("beneficiaries")
+}
+
+/// A loan facility extended to a customer.
+/// The loan lifecycle flows through: PENDING → APPROVED → DISBURSED → CLOSED
+/// (or DEFAULTED / REJECTED as terminal negative states).
+///
+/// Financial fields use Decimal(19,4) for the principal/disbursed amounts and
+/// Decimal(5,4) for the interest rate (supports rates like 12.7500%).
+model Loan {
+  id                String     @id @default(uuid()) @db.Uuid
+  customerId        String     @map("customer_id") @db.Uuid
+  accountId         String     @map("account_id") @db.Uuid /// Disbursement / repayment account.
+  approvedById      String?    @map("approved_by_id") @db.Uuid /// Employee (Manager) who approved.
+
+  /// Type of loan product (e.g., "HOME", "PERSONAL", "VEHICLE", "EDUCATION").
+  loanType          String     @map("loan_type") @db.VarChar(50)
+  status            LoanStatus @default(PENDING)
+
+  /// Requested / sanctioned principal amount.
+  principalAmount   Decimal    @map("principal_amount") @db.Decimal(19, 4)
+
+  /// Annualised interest rate (e.g., 8.5000 = 8.5%).
+  interestRate      Decimal    @map("interest_rate") @db.Decimal(5, 4)
+
+  /// Loan tenure in months.
+  tenureMonths      Int        @map("tenure_months")
+
+  /// Calculated EMI amount (pre-computed for performance).
+  emiAmount         Decimal    @map("emi_amount") @db.Decimal(19, 4)
+
+  /// Total amount disbursed (may differ from principal due to fees / insurance).
+  disbursedAmount   Decimal?   @map("disbursed_amount") @db.Decimal(19, 4)
+
+  /// Outstanding balance remaining. Decremented with each EMI payment.
+  outstandingBalance Decimal   @default(0) @map("outstanding_balance") @db.Decimal(19, 4)
+
+  appliedAt         DateTime   @default(now()) @map("applied_at")
+  approvedAt        DateTime?  @map("approved_at")
+  disbursedAt       DateTime?  @map("disbursed_at")
+  closedAt          DateTime?  @map("closed_at")
+  createdAt         DateTime   @default(now()) @map("created_at")
+  updatedAt         DateTime   @updatedAt @map("updated_at")
+
+  // ── Relations ──
+  customer     Customer      @relation(fields: [customerId], references: [id])
+  account      Account       @relation(fields: [accountId], references: [id])
+  approvedBy   Employee?     @relation("LoanApprover", fields: [approvedById], references: [id])
+  emiSchedules EMISchedule[] /// One-to-many: the full amortisation schedule.
+
+  @@index([customerId])
+  @@index([accountId])
+  @@index([status])
+  @@index([loanType])
+  @@index([appliedAt])
+  @@map("loans")
+}
+
+/// A single instalment in a loan's amortisation schedule.
+/// Generated when the loan is disbursed; updated as payments are received.
+///
+/// The principal / interest split per instalment enables accurate
+/// interest-income recognition and outstanding-balance tracking.
+model EMISchedule {
+  id               String    @id @default(uuid()) @db.Uuid
+  loanId           String    @map("loan_id") @db.Uuid
+
+  /// 1-indexed instalment number within the loan tenure.
+  instalmentNumber Int       @map("instalment_number")
+
+  /// Date on which this instalment is due.
+  dueDate          DateTime  @map("due_date") @db.Date
+
+  /// Total EMI amount for this instalment (principal + interest).
+  emiAmount        Decimal   @map("emi_amount") @db.Decimal(19, 4)
+
+  /// Principal component of this instalment.
+  principalComponent Decimal @map("principal_component") @db.Decimal(19, 4)
+
+  /// Interest component of this instalment.
+  interestComponent  Decimal @map("interest_component") @db.Decimal(19, 4)
+
+  /// Amount actually paid by the borrower (may differ if partial payment).
+  paidAmount       Decimal?  @map("paid_amount") @db.Decimal(19, 4)
+
+  /// Outstanding loan balance after this instalment is paid.
+  balanceAfter     Decimal   @map("balance_after") @db.Decimal(19, 4)
+
+  status           EMIStatus @default(UPCOMING)
+  paidAt           DateTime? @map("paid_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  // ── Relations ──
+  loan Loan @relation(fields: [loanId], references: [id])
+
+  /// Each loan has exactly one entry per instalment number.
+  @@unique([loanId, instalmentNumber], name: "unique_instalment_per_loan")
+  @@index([loanId, dueDate])
+  @@index([status])
+  @@index([dueDate])
+  @@map("emi_schedules")
+}
+
+/// Immutable audit trail for all security-sensitive and financial operations.
+///
+/// Architectural notes:
+///   - JSONB columns (`oldValue`, `newValue`) capture arbitrary before/after
+///     snapshots without requiring schema changes per entity.
+///   - `ipAddress` and `userAgent` support forensic investigation.
+///   - This table is append-only; no UPDATE or DELETE should ever be permitted
+///     at the application layer (enforce via database REVOKE or row-level
+///     security policies).
+model AuditLog {
+  id          String      @id @default(uuid()) @db.Uuid
+  userId      String?     @map("user_id") @db.Uuid /// NULL for system-initiated events.
+  action      AuditAction
+
+  /// The database table / entity affected (e.g., "accounts", "transactions").
+  entityType  String      @map("entity_type") @db.VarChar(100)
+
+  /// The primary key of the affected record.
+  entityId    String      @map("entity_id") @db.VarChar(64)
+
+  /// JSON snapshot of the record before the change (NULL for CREATE actions).
+  oldValue    Json?       @map("old_value") @db.JsonB
+
+  /// JSON snapshot of the record after the change (NULL for DELETE actions).
+  newValue    Json?       @map("new_value") @db.JsonB
+
+  /// Free-text description of the action for human review.
+  description String?     @db.VarChar(500)
+
+  ipAddress   String?     @map("ip_address") @db.VarChar(45) /// Supports IPv6.
+  userAgent   String?     @map("user_agent") @db.VarChar(500)
+  performedAt DateTime    @default(now()) @map("performed_at")
+
+  // ── Relations ──
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([entityType, entityId])
+  @@index([action])
+  @@index([performedAt(sort: Desc)])
+  @@map("audit_logs")
+}
+
+model Card {
+  id            String     @id @default(uuid()) @db.Uuid
+  customerId    String     @map("customer_id") @db.Uuid
+  accountId     String?    @map("account_id") @db.Uuid // Null for standalone credit cards
+  cardNumber    String     @unique @map("card_number") @db.VarChar(16)
+  cvv           String     @db.VarChar(4) // Hashed in practice
+  expiryMonth   Int        @map("expiry_month")
+  expiryYear    Int        @map("expiry_year")
+  type          CardType   @default(DEBIT)
+  status        CardStatus @default(ACTIVE)
+  dailyLimit    Decimal    @default(1000) @map("daily_limit") @db.Decimal(19, 4)
+  
+  issuedAt      DateTime   @default(now()) @map("issued_at")
+  createdAt     DateTime   @default(now()) @map("created_at")
+  updatedAt     DateTime   @updatedAt @map("updated_at")
+
+  customer      Customer   @relation(fields: [customerId], references: [id])
+  account       Account?   @relation(fields: [accountId], references: [id])
+
+  @@index([customerId])
+  @@index([accountId])
+  @@index([status])
+  @@map("cards")
+}
+
+model FixedDeposit {
+  id              String   @id @default(uuid()) @db.Uuid
+  accountId       String   @map("account_id") @db.Uuid // Associated savings account for maturity payout
+  principalAmount Decimal  @map("principal_amount") @db.Decimal(19, 4)
+  interestRate    Decimal  @map("interest_rate") @db.Decimal(5, 4)
+  maturityDate    DateTime @map("maturity_date") @db.Date
+  status          AccountStatus @default(ACTIVE) // Re-using AccountStatus
+  
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  account         Account  @relation(fields: [accountId], references: [id])
+
+  @@index([accountId])
+  @@map("fixed_deposits")
+}
+
+model KYCDocument {
+  id              String    @id @default(uuid()) @db.Uuid
+  customerId      String    @map("customer_id") @db.Uuid
+  documentType    String    @map("document_type") @db.VarChar(50) // PASSPORT, DRIVERS_LICENSE, etc.
+  fileUrl         String    @map("file_url") @db.Text // Local path or S3 URL
+  status          KYCStatus @default(PENDING)
+  reviewedById    String?   @map("reviewed_by_id") @db.Uuid
+  rejectionReason String?   @map("rejection_reason") @db.Text
+
+  uploadedAt      DateTime  @default(now()) @map("uploaded_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  customer        Customer  @relation(fields: [customerId], references: [id])
+  reviewedBy      User?     @relation(fields: [reviewedById], references: [id])
+
+  @@index([customerId])
+  @@index([status])
+  @@map("kyc_documents")
+}
+
+model Biller {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String   @db.VarChar(200)
+  category    String   @db.VarChar(100) // UTILITY, INTERNET, etc.
+  isActive    Boolean  @default(true) @map("is_active")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  payments    BillPayment[]
+
+  @@map("billers")
+}
+
+model BillPayment {
+  id          String   @id @default(uuid()) @db.Uuid
+  billerId    String   @map("biller_id") @db.Uuid
+  accountId   String   @map("account_id") @db.Uuid
+  amount      Decimal  @db.Decimal(19, 4)
+  status      TransactionStatus @default(PENDING)
+  paymentDate DateTime @default(now()) @map("payment_date")
+  
+  biller      Biller   @relation(fields: [billerId], references: [id])
+
+  @@index([accountId])
+  @@index([billerId])
+  @@map("bill_payments")
+}
+

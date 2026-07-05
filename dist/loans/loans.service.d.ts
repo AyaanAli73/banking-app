@@ -1,0 +1,51 @@
+import { PrismaService } from '../prisma/prisma.service';
+import { ApplyLoanDto } from './dto/apply-loan.dto';
+import { ReviewLoanDto } from './dto/review-loan.dto';
+import { Prisma } from '@prisma/client';
+export declare class LoansService {
+    private readonly prisma;
+    private readonly logger;
+    constructor(prisma: PrismaService);
+    applyLoan(userId: string, dto: ApplyLoanDto): Promise<{
+        id: string;
+        accountId: string;
+        status: import(".prisma/client").$Enums.LoanStatus;
+        createdAt: Date;
+        customerId: string;
+        interestRate: Prisma.Decimal;
+        closedAt: Date | null;
+        updatedAt: Date;
+        loanType: string;
+        principalAmount: Prisma.Decimal;
+        tenureMonths: number;
+        emiAmount: Prisma.Decimal;
+        disbursedAmount: Prisma.Decimal | null;
+        outstandingBalance: Prisma.Decimal;
+        appliedAt: Date;
+        approvedAt: Date | null;
+        disbursedAt: Date | null;
+        approvedById: string | null;
+    }>;
+    reviewLoan(loanId: string, reviewerUserId: string, dto: ReviewLoanDto): Promise<{
+        id: string;
+        accountId: string;
+        status: import(".prisma/client").$Enums.LoanStatus;
+        createdAt: Date;
+        customerId: string;
+        interestRate: Prisma.Decimal;
+        closedAt: Date | null;
+        updatedAt: Date;
+        loanType: string;
+        principalAmount: Prisma.Decimal;
+        tenureMonths: number;
+        emiAmount: Prisma.Decimal;
+        disbursedAmount: Prisma.Decimal | null;
+        outstandingBalance: Prisma.Decimal;
+        appliedAt: Date;
+        approvedAt: Date | null;
+        disbursedAt: Date | null;
+        approvedById: string | null;
+    }>;
+    private calculateEMI;
+    private generateAmortizationSchedule;
+}

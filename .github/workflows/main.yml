@@ -1,0 +1,103 @@
+name: Banking Management System CI/CD
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  backend-ci:
+    name: Backend CI (NestJS)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          # Since package.json is at the root for backend
+          cache-dependency-path: package-lock.json
+
+      - name: Install Backend Dependencies
+        run: npm ci
+
+      - name: Run Backend Linter
+        run: npm run lint --if-present
+
+      - name: Run Backend Unit Tests
+        run: npm run test --if-present
+
+      - name: Build Backend (NestJS)
+        # Prisma generation is required before Nest build if types are used
+        run: |
+          npx prisma generate
+          npm run build
+
+  frontend-ci:
+    name: Frontend CI (Next.js)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./frontend
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Frontend Dependencies
+        run: npm ci
+
+      - name: Run Frontend Linter
+        run: npm run lint --if-present
+
+      - name: Run Frontend Unit Tests
+        run: npm run test --if-present
+
+      - name: Build Frontend (Next.js)
+        # Next.js build command
+        run: npm run build
+
+  docker-build-verification:
+    name: Verify Docker Containerization
+    runs-on: ubuntu-latest
+    needs: [backend-ci, frontend-ci]
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Verifies that the backend Dockerfile compiles successfully
+      - name: Test Build Backend Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          tags: bank-backend:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Verifies that the frontend Dockerfile compiles successfully
+      - name: Test Build Frontend Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: false
+          tags: bank-frontend:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
